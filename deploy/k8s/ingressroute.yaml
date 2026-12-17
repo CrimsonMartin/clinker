@@ -1,0 +1,107 @@
+# Native Traefik routing for clinker.lanerate.io (Traefik v3 CRD provider).
+#
+# Mirrors ingress.yaml (ingress-nginx), which stays in place: nginx serves from the Ingress until
+# the cluster cutover, and the Ingress is the rollback path. ingress-nginx ignores these objects,
+# so applying them changes nothing while nginx owns ports 80/443.
+#
+#   nginx (ingress.yaml)                         Traefik (this file)
+#   whitelist-source-range: Cloudflare ranges -> Middleware clinker-cloudflare-only (ipAllowList, TCP peer)
+#   limit-rps 20, burst multiplier 5           -> Middleware clinker-ratelimit (average 20/s, burst 101, TCP peer)
+#   proxy-body-size 6m                         -> Middleware clinker-body-limit (buffering, 6 MiB)
+#   ssl-redirect (default on)                  -> done by the cluster's Traefik on entryPoint `web` (not here)
+#   HSTS (nginx default)                       -> added by the cluster's Traefik on entryPoint `websecure`
+#   tls secret clinker-lanerate-tls            -> tls.secretName (no tls.options: default TLS options)
+#
+# No route-level timeouts: nginx cut a silent upstream after 60 s; Traefik waits (Cloudflare gives up
+# at 100 s anyway). The API has no streaming or long-running endpoints.
+#
+# Applied by hand like the rest of deploy/k8s (`kubectl apply -k deploy/k8s` as cluster admin);
+# the CI deploy account cannot write routes.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: clinker-cloudflare-only
+  labels:
+    app.kubernetes.io/name: clinker-api
+spec:
+  ipAllowList:
+    # Same list as ingress.yaml and server/src/clientIp.ts (https://www.cloudflare.com/ips/,
+    # fetched 2026-11-08). No ipStrategy: Traefik checks the TCP peer, like ingress-nginx did.
+    # Everyone else gets 403.
+    sourceRange:
+      - 173.245.48.0/20
+      - 103.21.244.0/22
+      - 103.22.200.0/22
+      - 103.31.4.0/22
+      - 141.101.64.0/18
+      - 108.162.192.0/18
+      - 190.93.240.0/20
+      - 188.114.96.0/20
+      - 197.234.240.0/22
+      - 198.41.128.0/17
+      - 162.158.0.0/15
+      - 104.16.0.0/13
+      - 104.24.0.0/14
+      - 172.64.0.0/13
+      - 131.0.72.0/22
+      - 2400:cb00::/32
+      - 2606:4700::/32
+      - 2803:f800::/32
+      - 2405:b500::/32
+      - 2405:8100::/32
+      - 2a06:98c0::/29
+      - 2c0f:f248::/32
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: clinker-ratelimit
+  labels:
+    app.kubernetes.io/name: clinker-api
+spec:
+  rateLimit:
+    # nginx: limit_req rate=20r/s burst=100 nodelay, keyed on the TCP peer (a Cloudflare edge).
+    # nginx admits 1+burst at once, Traefik admits `burst`, hence 101. No sourceCriterion = TCP peer
+    # here too. Over-limit answers 429 (nginx answered 503). Per-client limits stay in the app
+    # (keyed on CF-Connecting-IP).
+    average: 20
+    period: 1s
+    burst: 101
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: clinker-body-limit
+  labels:
+    app.kubernetes.io/name: clinker-api
+spec:
+  buffering:
+    # nginx: client_max_body_size 6m (6291456 bytes) + proxy_request_buffering on -> 413 above it.
+    maxRequestBodyBytes: 6291456
+    # nginx: proxy_buffering off -> stream responses, do not buffer them.
+    disableResponseBuffer: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: clinker-api
+  labels:
+    app.kubernetes.io/name: clinker-api
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`clinker.lanerate.io`)
+      middlewares:
+        # Order matters: refuse non-Cloudflare peers before they use rate-limit tokens or
+        # upload a body.
+        - name: clinker-cloudflare-only
+        - name: clinker-ratelimit
+        - name: clinker-body-limit
+      services:
+        - kind: Service
+          name: clinker-api
+          port: http
+  tls:
+    secretName: clinker-lanerate-tls
