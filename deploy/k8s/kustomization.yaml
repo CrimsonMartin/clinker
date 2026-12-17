@@ -16,6 +16,7 @@ resources:
   - api-deployment.yaml
   - api-service.yaml
   - ingress.yaml
+  - ingressroute.yaml        # Traefik IngressRoute + Middlewares (additive; ingress.yaml stays)
   - api-networkpolicy.yaml
   # NOTE: secret.example.yaml is intentionally NOT listed; never commit real secrets.
 

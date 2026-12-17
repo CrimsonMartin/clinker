@@ -8,7 +8,8 @@ k8s/
   namespace.yaml         `clinker` namespace (Pod Security "restricted")
   api-deployment.yaml    2 replicas, /readyz + /healthz probes, non-root, read-only rootfs
   api-service.yaml       ClusterIP :80 -> :8080
-  ingress.yaml           clinker.lanerate.io (PATCHME: ingressClassName, TLS secret, issuer)
+  ingress.yaml           clinker.lanerate.io for ingress-nginx (PATCHME: ingressClassName, TLS secret, issuer)
+  ingressroute.yaml      the same routing as native Traefik CRDs (IngressRoute + 3 Middlewares)
   secret.example.yaml    documentation only, NOT applied by kustomize
   postgres/              optional Component: StatefulSet (5Gi PVC) + headless Service + NetworkPolicy
 github-workflow-api-image.yml   move to .github/workflows/api-image.yml
@@ -159,11 +160,34 @@ replicasets and pods), waits for the rollout, and runs `kubectl rollout undo` if
 Only the image tag is deployed automatically. Changes to the manifests in `deploy/k8s` still
 need `kubectl apply -k deploy/k8s` run by hand.
 
+## Ingress: nginx today, Traefik CRDs prepared
+
+The Hetzner cluster is moving from ingress-nginx to Traefik v3. Traefik reads only its own CRDs,
+so `ingressroute.yaml` carries the same routing as `ingress.yaml`:
+
+| ingress-nginx (`ingress.yaml`) | Traefik (`ingressroute.yaml`) |
+|---|---|
+| `whitelist-source-range` (Cloudflare ranges) | Middleware `clinker-cloudflare-only` (`ipAllowList` on the TCP peer, 403) |
+| `limit-rps: 20`, `limit-burst-multiplier: 5` | Middleware `clinker-ratelimit` (average 20/s, burst 101, TCP peer); over-limit is 429 instead of 503 |
+| `proxy-body-size: 6m` | Middleware `clinker-body-limit` (`buffering`, 6291456 bytes, 413; responses not buffered) |
+| HTTP to HTTPS redirect, HSTS | done for every host by the cluster's Traefik entryPoints |
+| TLS secret `clinker-lanerate-tls` | `tls.secretName: clinker-lanerate-tls` (no `tls.options`, which would bring back 421s) |
+
+Both files are applied (`kubectl apply -k deploy/k8s`, as cluster admin; the CI deploy account has no
+rights on Ingresses or IngressRoutes). ingress-nginx ignores the IngressRoute and Traefik ignores the
+Ingress, so whichever controller owns ports 80/443 serves the site. Keep `ingress.yaml`: it is the
+rollback, and its cert-manager annotation is what creates and renews the `clinker-lanerate-tls`
+Certificate. Before ever deleting the Ingress, add a standalone `Certificate` with the same
+`secretName` and `dnsNames`, or the Certificate is garbage-collected and stops renewing.
+
+When changing routing (Cloudflare ranges, limits), change both files.
+
 ## Network hardening
 
 - `ingress.yaml` allows only Cloudflare's IP ranges (`whitelist-source-range`), so the origin
   can't be hit directly to bypass Cloudflare or the app's rate limits. If Cloudflare publishes
-  new ranges (https://www.cloudflare.com/ips/), update the list there and in `server/src`.
+  new ranges (https://www.cloudflare.com/ips/), update the list there, in `ingressroute.yaml`
+  and in `server/src`.
 - `api-networkpolicy.yaml` limits the API pod's outbound traffic to DNS, its Postgres and
   HTTPS to public addresses (no cluster, node, private or metadata-service addresses).
 
